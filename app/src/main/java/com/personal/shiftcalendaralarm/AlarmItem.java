@@ -38,6 +38,7 @@ public class AlarmItem {
     public long nextTriggerMillis;
     public long folderId;
     public int sortOrder;
+    public String soundUri = "";
 
     public AlarmItem(long id, String title, String memo, String alarmMode, boolean enabled,
                      int hour, int minute, String startDate, String repeatType,

@@ -12,6 +12,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -34,6 +35,8 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.NumberPicker;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
@@ -43,6 +46,7 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
@@ -53,6 +57,12 @@ import java.util.Locale;
 public class MainActivity extends Activity {
     private static final int REQUEST_BACKUP_CREATE = 9101;
     private static final int REQUEST_BACKUP_OPEN = 9102;
+    private static final int REQUEST_SOUND_RINGTONE = 9103;
+    private static final int REQUEST_SOUND_FILE = 9104;
+
+    private static final int MONTH_TONE_CURRENT = 0;
+    private static final int MONTH_TONE_PAST = 1;
+    private static final int MONTH_TONE_FUTURE = 2;
 
     private DatabaseHelper db;
     private LocalDate currentMonth;
@@ -68,6 +78,7 @@ public class MainActivity extends Activity {
     private boolean monthAnimating;
     private boolean monthDragging;
     private LocalDate selectedDate;
+    private LocalDate lastRenderedToday;
     private LocalDate lastTappedDate;
     private long lastTapTime;
     private LinearLayout memoPanel;
@@ -82,6 +93,7 @@ public class MainActivity extends Activity {
     private boolean touchStartedInCalendar;
     private int titleSecretTapCount;
     private long lastTitleSecretTapTime;
+    private SoundPickedCallback pendingSoundCallback;
 
     private final int[] eventPalette = new int[]{
             Color.rgb(255, 59, 48),
@@ -118,6 +130,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (lastRenderedToday != null && monthTitle != null && !LocalDate.now().equals(lastRenderedToday)) {
+            renderMonth();
+        }
         checkMissedAlarmPopup();
     }
 
@@ -299,6 +314,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQUEST_SOUND_RINGTONE || requestCode == REQUEST_SOUND_FILE) {
+            handleSoundPickResult(requestCode, resultCode, data);
+            return;
+        }
         if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
         if (requestCode == REQUEST_BACKUP_CREATE) {
@@ -443,9 +462,14 @@ public class MainActivity extends Activity {
 
     private void renderMonth() {
         monthTitle.setText(currentMonth.format(DateUtil.MONTH_TITLE));
+        lastRenderedToday = LocalDate.now();
 
+        LocalDate monthEnd = currentMonth.withDayOfMonth(currentMonth.lengthOfMonth());
+        DatabaseHelper.BaseDateChange patternChange = DatabaseHelper.findBaseDateChange(db.getBaseDateChanges(), monthEnd);
         LocalDate baseDate = db.getBaseDate();
-        if (baseDate == null) {
+        if (patternChange != null) {
+            baseInfoText.setText("패턴 변경 " + DateUtil.iso(patternChange.fromDate) + "부터 / 주→당→비 / 주간+휴일=주휴");
+        } else if (baseDate == null) {
             baseInfoText.setText("주간 시작일 미설정");
         } else {
             baseInfoText.setText("주간 시작일 " + DateUtil.iso(baseDate) + " / 주→당→비 / 주간+휴일=주휴");
@@ -463,7 +487,10 @@ public class MainActivity extends Activity {
 
     private void renderMonthIntoGrid(GridLayout grid, LocalDate displayMonth) {
         grid.removeAllViews();
-        addWeekHeaders(grid);
+        int monthTone = monthToneFor(displayMonth);
+        grid.setBackgroundColor(monthTone == MONTH_TONE_CURRENT
+                ? Color.TRANSPARENT : monthBackgroundColor(monthTone, true));
+        addWeekHeaders(grid, monthTone);
 
         List<PeriodEvent> monthEvents = db.getEventsForMonth(displayMonth);
         LocalDate firstDay = displayMonth.withDayOfMonth(1);
@@ -475,11 +502,38 @@ public class MainActivity extends Activity {
 
         for (int i = 0; i < 42; i++) {
             LocalDate date = gridStart.plusDays(i);
-            grid.addView(createDayCell(date, monthEvents, eventLaneMap, displayMonth, eventLaneCount));
+            grid.addView(createDayCell(date, monthEvents, eventLaneMap, displayMonth, eventLaneCount, monthTone));
         }
     }
 
-    private void addWeekHeaders(GridLayout grid) {
+    private int monthToneFor(LocalDate displayMonth) {
+        LocalDate thisMonth = LocalDate.now().withDayOfMonth(1);
+        LocalDate targetMonth = displayMonth.withDayOfMonth(1);
+        if (targetMonth.isBefore(thisMonth)) return MONTH_TONE_PAST;
+        if (targetMonth.isAfter(thisMonth)) return MONTH_TONE_FUTURE;
+        return MONTH_TONE_CURRENT;
+    }
+
+    private int monthBackgroundColor(int monthTone, boolean inCurrentMonth) {
+        if (monthTone == MONTH_TONE_PAST) return Color.rgb(235, 235, 238);
+        if (monthTone == MONTH_TONE_FUTURE) return Color.rgb(255, 251, 236);
+        return inCurrentMonth ? Color.WHITE : Color.rgb(250, 250, 250);
+    }
+
+    private int toneColor(int color, int monthTone) {
+        if (monthTone != MONTH_TONE_PAST || isNoColor(color)) return color;
+        return blendColor(color, Color.rgb(150, 150, 156), 0.38f);
+    }
+
+    private int blendColor(int color, int target, float targetRatio) {
+        float keep = 1f - targetRatio;
+        int r = (int) (Color.red(color) * keep + Color.red(target) * targetRatio);
+        int g = (int) (Color.green(color) * keep + Color.green(target) * targetRatio);
+        int b = (int) (Color.blue(color) * keep + Color.blue(target) * targetRatio);
+        return Color.rgb(r, g, b);
+    }
+
+    private void addWeekHeaders(GridLayout grid, int monthTone) {
         String[] headers = new String[]{"일", "월", "화", "수", "목", "금", "토"};
         for (int i = 0; i < headers.length; i++) {
             TextView tv = new TextView(this);
@@ -488,9 +542,9 @@ public class MainActivity extends Activity {
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setTextSize(12);
             tv.setPadding(0, dp(2), 0, dp(2));
-            if (i == 0) tv.setTextColor(Color.rgb(211, 47, 47));
-            else if (i == 6) tv.setTextColor(Color.rgb(21, 101, 192));
-            else tv.setTextColor(Color.DKGRAY);
+            if (i == 0) tv.setTextColor(toneColor(Color.rgb(211, 47, 47), monthTone));
+            else if (i == 6) tv.setTextColor(toneColor(Color.rgb(21, 101, 192), monthTone));
+            else tv.setTextColor(toneColor(Color.DKGRAY, monthTone));
 
             GridLayout.LayoutParams params = new GridLayout.LayoutParams();
             params.width = 0;
@@ -501,7 +555,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private View createDayCell(final LocalDate date, List<PeriodEvent> monthEvents, Map<Long, Integer> eventLaneMap, LocalDate displayMonth, int eventLaneCount) {
+    private View createDayCell(final LocalDate date, List<PeriodEvent> monthEvents, Map<Long, Integer> eventLaneMap, LocalDate displayMonth, int eventLaneCount, int monthTone) {
         boolean inCurrentMonth = date.getMonthValue() == displayMonth.getMonthValue() && date.getYear() == displayMonth.getYear();
         boolean isToday = date.equals(LocalDate.now());
         boolean isSelected = selectedDate != null && date.equals(selectedDate);
@@ -513,7 +567,9 @@ public class MainActivity extends Activity {
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         cell.setPadding(0, dp(2), 0, dp(1));
-        cell.setBackground(makeCellBackground(inCurrentMonth, isToday, isSelected));
+        boolean todayHighlight = isToday && inCurrentMonth;
+        int cellBackground = todayHighlight ? Color.rgb(255, 235, 241) : monthBackgroundColor(monthTone, inCurrentMonth);
+        cell.setBackground(makeCellBackground(cellBackground, monthTone, todayHighlight, isSelected));
         cell.setOnClickListener(v -> {
             long now = System.currentTimeMillis();
             boolean doubleTap = lastTappedDate != null && lastTappedDate.equals(date) && now - lastTapTime < 420;
@@ -541,30 +597,43 @@ public class MainActivity extends Activity {
         dateText.setTextSize(isToday ? 12 : 10);
         dateText.setTypeface(isToday ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         dateText.setGravity(Gravity.CENTER);
-        if (!inCurrentMonth) dateText.setTextColor(Color.rgb(190, 190, 195));
-        else if (isHoliday || date.getDayOfWeek() == DayOfWeek.SUNDAY) dateText.setTextColor(Color.rgb(255, 59, 48));
-        else if (date.getDayOfWeek() == DayOfWeek.SATURDAY) dateText.setTextColor(Color.rgb(0, 122, 255));
-        else dateText.setTextColor(Color.rgb(28, 28, 30));
-        cell.addView(dateText, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(15)));
+        if (!inCurrentMonth) dateText.setTextColor(monthTone == MONTH_TONE_PAST ? Color.rgb(176, 176, 182) : Color.rgb(190, 190, 195));
+        else if (isHoliday || date.getDayOfWeek() == DayOfWeek.SUNDAY) dateText.setTextColor(toneColor(Color.rgb(255, 59, 48), monthTone));
+        else if (date.getDayOfWeek() == DayOfWeek.SATURDAY) dateText.setTextColor(toneColor(Color.rgb(0, 122, 255), monthTone));
+        else dateText.setTextColor(toneColor(Color.rgb(28, 28, 30), monthTone));
 
-        View todayUnderline = new View(this);
-        todayUnderline.setBackgroundColor(isToday ? (inCurrentMonth ? Color.rgb(0, 122, 255) : Color.rgb(150, 150, 155)) : Color.TRANSPARENT);
-        LinearLayout.LayoutParams underlineParams = new LinearLayout.LayoutParams(dp(16), dp(2));
-        underlineParams.gravity = Gravity.CENTER_HORIZONTAL;
-        underlineParams.setMargins(0, 0, 0, dp(1));
-        cell.addView(todayUnderline, underlineParams);
+        if (isToday) {
+            GradientDrawable todayBox = new GradientDrawable();
+            todayBox.setColor(inCurrentMonth ? Color.WHITE : Color.TRANSPARENT);
+            todayBox.setCornerRadius(dp(4));
+            todayBox.setStroke(Math.max(2, Math.round(getResources().getDisplayMetrics().density * 1.5f)),
+                    inCurrentMonth ? Color.rgb(0, 122, 255) : Color.rgb(150, 150, 155));
+            dateText.setBackground(todayBox);
+            dateText.setIncludeFontPadding(false);
+            dateText.setMinWidth(dp(24));
+            dateText.setPadding(dp(3), 0, dp(3), 0);
+            LinearLayout.LayoutParams todayBoxParams = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(17));
+            todayBoxParams.gravity = Gravity.CENTER_HORIZONTAL;
+            todayBoxParams.setMargins(0, 0, 0, dp(1));
+            cell.addView(dateText, todayBoxParams);
+        } else {
+            cell.addView(dateText, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(15)));
+            cell.addView(new View(this), new LinearLayout.LayoutParams(dp(16), dp(3)));
+        }
 
         ShiftResult result = calculateShift(date);
         if (result.finalShift != null) {
-            int badgeColor = inCurrentMonth ? result.finalShift.color : fadeColor(result.finalShift.color);
+            int shiftColor = toneColor(result.finalShift.color, monthTone);
+            int badgeColor = inCurrentMonth ? shiftColor : fadeColor(shiftColor, monthTone);
             TextView shiftBadge = new TextView(this);
             shiftBadge.setText(result.finalShift.displayShortName());
             shiftBadge.setSingleLine(true);
             shiftBadge.setGravity(Gravity.CENTER);
             shiftBadge.setTextSize(12.5f);
             shiftBadge.setTypeface(Typeface.DEFAULT_BOLD);
-            shiftBadge.setTextColor(inCurrentMonth ? Color.rgb(45, 45, 48) : Color.rgb(150, 150, 155));
+            shiftBadge.setTextColor(inCurrentMonth ? toneColor(Color.rgb(45, 45, 48), monthTone) : Color.rgb(150, 150, 155));
             shiftBadge.setBackground(makeCircleBackground(badgeColor));
             LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(dp(30), dp(30));
             badgeParams.gravity = Gravity.CENTER_HORIZONTAL;
@@ -588,7 +657,7 @@ public class MainActivity extends Activity {
             holidayText.setTextSize(7);
             holidayText.setSingleLine(true);
             holidayText.setGravity(Gravity.CENTER);
-            holidayText.setTextColor(Color.rgb(255, 59, 48));
+            holidayText.setTextColor(toneColor(Color.rgb(255, 59, 48), monthTone));
             cell.addView(holidayText, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, dp(8)));
         }
@@ -615,7 +684,8 @@ public class MainActivity extends Activity {
             for (int lane = 0; lane < renderLaneCount; lane++) {
                 View bar = new View(this);
                 if (laneEvents[lane] != null) {
-                    int barColor = inCurrentMonth ? laneEvents[lane].color : fadeColor(laneEvents[lane].color);
+                    int eventColor = toneColor(laneEvents[lane].color, monthTone);
+                    int barColor = inCurrentMonth ? eventColor : fadeColor(eventColor, monthTone);
                     bar.setBackgroundColor(barColor);
                 } else {
                     bar.setBackgroundColor(Color.TRANSPARENT);
@@ -1251,6 +1321,10 @@ public class MainActivity extends Activity {
         addShift.setText("3교대 조건 알람 만들기");
         root.addView(addShift, matchWrap());
 
+        Button soundButton = new Button(this);
+        soundButton.setText("기본 알람음 설정");
+        root.addView(soundButton, matchWrap());
+
         Button permissionButton = new Button(this);
         permissionButton.setText("알람/배터리 권한 안내");
         root.addView(permissionButton, matchWrap());
@@ -1264,8 +1338,121 @@ public class MainActivity extends Activity {
         allButton.setOnClickListener(v -> { dialog.dismiss(); showAlarmListForFolder(-1L, "전체 알람", false); });
         addBasic.setOnClickListener(v -> { dialog.dismiss(); showAddBasicAlarmDialog(); });
         addShift.setOnClickListener(v -> { dialog.dismiss(); showAddShiftAlarmDialog(); });
+        soundButton.setOnClickListener(v -> showDefaultAlarmSoundDialog());
         permissionButton.setOnClickListener(v -> showAlarmPermissionGuide());
         dialog.show();
+    }
+
+    private interface SoundPickedCallback {
+        void onPicked(String soundUri);
+    }
+
+    private void showDefaultAlarmSoundDialog() {
+        final String current = db.getDefaultAlarmSound();
+        new AlertDialog.Builder(this)
+                .setTitle("기본 알람음 설정")
+                .setMessage("현재: " + AlarmSound.title(this, current) + "\n\n"
+                        + "알람마다 따로 지정하지 않으면 이 알람음이 울립니다.\n"
+                        + "알람별 알람음은 알람 만들기/수정 화면에서 바꿀 수 있습니다.")
+                .setPositiveButton("변경", (dialog, which) -> showSoundSourcePicker(
+                        "기본 알람음 선택", AlarmSound.PHONE_DEFAULT_LABEL + " 사용", current, picked -> {
+                            db.setDefaultAlarmSound(picked);
+                            Toast.makeText(this, "기본 알람음: " + AlarmSound.title(this, picked), Toast.LENGTH_SHORT).show();
+                        }))
+                .setNegativeButton("닫기", null)
+                .show();
+    }
+
+    private void showSoundSourcePicker(String title, String defaultOptionLabel, final String currentSound, final SoundPickedCallback callback) {
+        String[] items = new String[]{
+                defaultOptionLabel,
+                "알람음 목록에서 선택",
+                "벨소리 목록에서 선택",
+                "음악 파일에서 선택"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(items, (dialog, which) -> {
+                    if (which == 0) callback.onPicked("");
+                    else if (which == 1) openRingtonePicker(RingtoneManager.TYPE_ALARM, currentSound, callback);
+                    else if (which == 2) openRingtonePicker(RingtoneManager.TYPE_RINGTONE, currentSound, callback);
+                    else openSoundFilePicker(callback);
+                })
+                .setNegativeButton("취소", null)
+                .show();
+    }
+
+    private void openRingtonePicker(int ringtoneType, String currentSound, SoundPickedCallback callback) {
+        try {
+            Intent intent = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, ringtoneType);
+            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "알람음 선택");
+            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
+            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, false);
+            Uri existing = AlarmSound.parse(currentSound);
+            if (existing == null) existing = RingtoneManager.getActualDefaultRingtoneUri(this, ringtoneType);
+            if (existing != null) intent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, existing);
+            pendingSoundCallback = callback;
+            startActivityForResult(intent, REQUEST_SOUND_RINGTONE);
+        } catch (Exception e) {
+            pendingSoundCallback = null;
+            Toast.makeText(this, "알람음 선택 화면을 열지 못했습니다.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openSoundFilePicker(SoundPickedCallback callback) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("audio/*");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            pendingSoundCallback = callback;
+            startActivityForResult(intent, REQUEST_SOUND_FILE);
+        } catch (Exception e) {
+            pendingSoundCallback = null;
+            Toast.makeText(this, "음악 파일 선택 화면을 열지 못했습니다.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void handleSoundPickResult(int requestCode, int resultCode, Intent data) {
+        SoundPickedCallback callback = pendingSoundCallback;
+        pendingSoundCallback = null;
+        if (resultCode != RESULT_OK || data == null || callback == null) return;
+
+        Uri picked;
+        if (requestCode == REQUEST_SOUND_RINGTONE) {
+            picked = data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+        } else {
+            picked = data.getData();
+            if (picked != null) {
+                try {
+                    getContentResolver().takePersistableUriPermission(picked, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) { }
+            }
+        }
+        if (picked == null) {
+            Toast.makeText(this, "알람음을 선택하지 않았습니다.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        callback.onPicked(picked.toString());
+    }
+
+    private Button makeAlarmSoundButton(final String[] soundUri) {
+        final Button button = new Button(this);
+        button.setAllCaps(false);
+        button.setText(alarmSoundButtonLabel(soundUri[0]));
+        button.setOnClickListener(v -> showSoundSourcePicker("알람음 선택", "앱 기본 알람음 사용", soundUri[0], picked -> {
+            soundUri[0] = picked;
+            button.setText(alarmSoundButtonLabel(picked));
+        }));
+        return button;
+    }
+
+    private String alarmSoundButtonLabel(String soundUri) {
+        if (AlarmSound.isEmpty(soundUri)) {
+            return "알람음: 앱 기본 (" + AlarmSound.title(this, db.getDefaultAlarmSound()) + ")";
+        }
+        return "알람음: " + AlarmSound.title(this, soundUri);
     }
 
     private void showAddAlarmFolderDialog(final Runnable afterAdd) {
@@ -1516,6 +1703,7 @@ public class MainActivity extends Activity {
             db.updateAlarmEnabled(newId, false);
             db.updateAlarmNextTrigger(newId, -1L);
             db.updateAlarmFolder(newId, source.folderId);
+            db.updateAlarmSound(newId, source.soundUri);
             if (AlarmItem.MODE_SHIFT.equals(source.alarmMode)) {
                 List<AlarmCondition> oldConditions = db.getAlarmConditions(source.id);
                 List<AlarmCondition> newConditions = new ArrayList<>();
@@ -1602,6 +1790,9 @@ public class MainActivity extends Activity {
         repeatButton.setOnClickListener(v -> showRepeatPicker(repeatType, repeatButton));
         root.addView(repeatButton, matchWrap());
 
+        final String[] soundUri = new String[]{""};
+        root.addView(makeAlarmSoundButton(soundUri), matchWrap());
+
         new AlertDialog.Builder(this)
                 .setTitle("기본 알람 추가")
                 .setView(wrapInScrollView(root))
@@ -1628,6 +1819,7 @@ public class MainActivity extends Activity {
                             AlarmItem.HOLIDAY_ANY,
                             AlarmItem.WEEKDAY_ALL_MASK,
                             true);
+                    db.updateAlarmSound(id, soundUri[0]);
                     AlarmScheduler.scheduleAlarm(this, id);
                     Toast.makeText(this, "알람을 추가했습니다.", Toast.LENGTH_SHORT).show();
                     showAlarmList();
@@ -1682,6 +1874,9 @@ public class MainActivity extends Activity {
         addConditionButton.setOnClickListener(v -> showAddConditionGroupDialog(conditionGroups, conditionRoot));
         root.addView(addConditionButton, matchWrap());
 
+        final String[] soundUri = new String[]{""};
+        root.addView(makeAlarmSoundButton(soundUri), matchWrap());
+
         new AlertDialog.Builder(this)
                 .setTitle("3교대 조건 알람 추가")
                 .setView(wrapInScrollView(root))
@@ -1701,6 +1896,7 @@ public class MainActivity extends Activity {
                             conditionGroups.get(0).weekdayMask,
                             true);
                     db.replaceAlarmConditions(id, conditionGroups);
+                    db.updateAlarmSound(id, soundUri[0]);
                     AlarmScheduler.scheduleAlarm(this, id);
                     Toast.makeText(this, "3교대 조건 알람을 추가했습니다.", Toast.LENGTH_SHORT).show();
                     showAlarmList();
@@ -1750,6 +1946,9 @@ public class MainActivity extends Activity {
         repeatButton.setOnClickListener(v -> showRepeatPicker(repeatType, repeatButton));
         root.addView(repeatButton, matchWrap());
 
+        final String[] soundUri = new String[]{alarm.soundUri == null ? "" : alarm.soundUri};
+        root.addView(makeAlarmSoundButton(soundUri), matchWrap());
+
         new AlertDialog.Builder(this)
                 .setTitle("기본 알람 수정")
                 .setView(wrapInScrollView(root))
@@ -1779,6 +1978,7 @@ public class MainActivity extends Activity {
                             AlarmItem.HOLIDAY_ANY,
                             AlarmItem.WEEKDAY_ALL_MASK,
                             true);
+                    db.updateAlarmSound(alarm.id, soundUri[0]);
                     AlarmScheduler.scheduleAlarm(this, alarm.id);
                     refreshAlarmRowAfterEdit(alarm, rowTitle, rowDesc, rowToggle);
                     Toast.makeText(this, "알람을 수정했습니다.", Toast.LENGTH_SHORT).show();
@@ -1836,6 +2036,9 @@ public class MainActivity extends Activity {
         addConditionButton.setOnClickListener(v -> showAddConditionGroupDialog(conditionGroups, conditionRoot));
         root.addView(addConditionButton, matchWrap());
 
+        final String[] soundUri = new String[]{alarm.soundUri == null ? "" : alarm.soundUri};
+        root.addView(makeAlarmSoundButton(soundUri), matchWrap());
+
         new AlertDialog.Builder(this)
                 .setTitle("3교대 조건 알람 수정")
                 .setView(wrapInScrollView(root))
@@ -1858,6 +2061,7 @@ public class MainActivity extends Activity {
                             conditionGroups.get(0).weekdayMask,
                             true);
                     db.replaceAlarmConditions(alarm.id, conditionGroups);
+                    db.updateAlarmSound(alarm.id, soundUri[0]);
                     AlarmScheduler.scheduleAlarm(this, alarm.id);
                     refreshAlarmRowAfterEdit(alarm, rowTitle, rowDesc, rowToggle);
                     Toast.makeText(this, "조건 알람을 수정했습니다.", Toast.LENGTH_SHORT).show();
@@ -1882,6 +2086,7 @@ public class MainActivity extends Activity {
         alarm.weekdayMask = updated.weekdayMask;
         alarm.vibrate = updated.vibrate;
         alarm.nextTriggerMillis = updated.nextTriggerMillis;
+        alarm.soundUri = updated.soundUri;
         setAlarmTitleText(rowTitle, alarm);
         rowDesc.setText(describeAlarm(alarm));
         rowToggle.setText(alarm.enabled ? "끄기" : "켜기");
@@ -2275,6 +2480,9 @@ public class MainActivity extends Activity {
             sb.append("기본 알람 / ").append(repeatLabel(alarm.repeatType));
             sb.append(" / 시작: ").append(alarm.startDate);
         }
+        if (!AlarmSound.isEmpty(alarm.soundUri)) {
+            sb.append("\n알람음: ").append(AlarmSound.title(this, alarm.soundUri));
+        }
         sb.append("\n다음: ").append(formatTrigger(alarm.nextTriggerMillis));
         return sb.toString();
     }
@@ -2620,11 +2828,12 @@ public class MainActivity extends Activity {
 
     private void showSettingsDialog() {
         String[] items = new String[]{
-                "주간 시작일 설정",
+                "주간 시작일(근무 패턴) 설정",
                 "근무 종류 관리",
                 "기간 일정 목록",
                 "휴일 수동 관리",
                 "공휴일 보기",
+                "기본 알람음 설정",
                 "앱 정보"
         };
         new AlertDialog.Builder(this)
@@ -2635,22 +2844,30 @@ public class MainActivity extends Activity {
                     else if (which == 2) showPeriodEventList();
                     else if (which == 3) showManualHolidayManager();
                     else if (which == 4) showHolidayInfo();
+                    else if (which == 5) showDefaultAlarmSoundDialog();
                     else showAboutDialog();
                 })
                 .show();
     }
 
     private void showBaseDateDialog(boolean firstRun) {
-        LocalDate initial = db.getBaseDate();
+        final List<DatabaseHelper.BaseDateChange> changes = firstRun
+                ? new ArrayList<DatabaseHelper.BaseDateChange>() : db.getBaseDateChanges();
+        final LocalDate wholeBaseDate = db.getBaseDate();
+        LocalDate initial = firstRun ? null : db.getBaseDateFor(LocalDate.now());
+        if (initial == null) initial = wholeBaseDate;
         if (initial == null) initial = LocalDate.now();
         final LocalDate[] selected = new LocalDate[]{initial};
+        final int[] shiftOffset = new int[]{0};
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(16), dp(10), dp(16), 0);
 
         TextView guide = new TextView(this);
-        guide.setText("주간 근무가 시작되는 날짜를 선택하세요. 이 날짜를 기준으로 주간 → 당직 → 비번이 반복됩니다.");
+        guide.setText(firstRun
+                ? "주간 근무가 시작되는 날짜를 선택하세요. 이 날짜를 기준으로 주간 → 당직 → 비번이 반복됩니다."
+                : "기준 날짜와 그 날의 근무를 선택하세요. 그 날짜부터 주간 → 당직 → 비번 순서로 반복됩니다.");
         guide.setTextSize(15);
         root.addView(guide, matchWrap());
 
@@ -2669,22 +2886,143 @@ public class MainActivity extends Activity {
         }));
         root.addView(pickButton, matchWrap());
 
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(firstRun ? "첫 설정: 주간 시작일" : "주간 시작일 설정")
+        final RadioButton fromDateOption = new RadioButton(this);
+        final RadioButton allOption = new RadioButton(this);
+        Button undoButton = null;
+        if (!firstRun) {
+            final String[] baseShiftNames = baseShiftNames();
+            final Button shiftButton = new Button(this);
+            shiftButton.setAllCaps(false);
+            shiftButton.setText("선택한 날짜의 근무: " + baseShiftNames[0]);
+            shiftButton.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("선택한 날짜의 근무")
+                    .setItems(baseShiftNames, (d, which) -> {
+                        shiftOffset[0] = which;
+                        shiftButton.setText("선택한 날짜의 근무: " + baseShiftNames[which]);
+                    })
+                    .show());
+            root.addView(shiftButton, matchWrap());
+
+            TextView scopeTitle = new TextView(this);
+            scopeTitle.setText("적용 범위");
+            scopeTitle.setTextSize(15);
+            scopeTitle.setTypeface(Typeface.DEFAULT_BOLD);
+            scopeTitle.setPadding(0, dp(12), 0, dp(2));
+            root.addView(scopeTitle, matchWrap());
+
+            RadioGroup scopeGroup = new RadioGroup(this);
+            scopeGroup.setOrientation(RadioGroup.VERTICAL);
+            fromDateOption.setId(View.generateViewId());
+            fromDateOption.setText("선택한 날짜부터 적용 (이전 근무는 그대로 유지)");
+            fromDateOption.setTextSize(14);
+            scopeGroup.addView(fromDateOption, matchWrap());
+            allOption.setId(View.generateViewId());
+            allOption.setText("전체 기간에 적용 (과거 근무도 함께 변경)");
+            allOption.setTextSize(14);
+            scopeGroup.addView(allOption, matchWrap());
+            scopeGroup.check(fromDateOption.getId());
+            root.addView(scopeGroup, matchWrap());
+
+            StringBuilder history = new StringBuilder();
+            history.append("처음 주간 시작일: ").append(wholeBaseDate == null ? "-" : DateUtil.iso(wholeBaseDate));
+            if (changes.isEmpty()) {
+                history.append("\n패턴 변경 이력: 없음");
+            } else {
+                history.append("\n패턴 변경 이력:");
+                for (DatabaseHelper.BaseDateChange change : changes) {
+                    int offset = (int) Math.floorMod(ChronoUnit.DAYS.between(change.baseDate, change.fromDate), 3L);
+                    history.append("\n · ").append(DateUtil.iso(change.fromDate))
+                            .append("부터 (그날 ").append(baseShiftNames[offset]).append(")");
+                }
+            }
+            TextView historyText = new TextView(this);
+            historyText.setText(history.toString());
+            historyText.setTextSize(13);
+            historyText.setTextColor(Color.rgb(99, 99, 102));
+            historyText.setPadding(0, dp(10), 0, dp(4));
+            root.addView(historyText, matchWrap());
+
+            if (!changes.isEmpty()) {
+                undoButton = new Button(this);
+                undoButton.setText("마지막 패턴 변경 취소 (" + DateUtil.iso(changes.get(changes.size() - 1).fromDate) + ")");
+                undoButton.setTextSize(13);
+                root.addView(undoButton, matchWrap());
+            }
+        }
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(firstRun ? "첫 설정: 주간 시작일" : "주간 시작일(근무 패턴) 설정")
                 .setView(wrapInScrollView(root))
                 .setPositiveButton("저장", (d, which) -> {
-                    db.setBaseDate(selected[0]);
-                    Toast.makeText(this, "주간 시작일을 저장했습니다.", Toast.LENGTH_SHORT).show();
-                    
-                    // ⭐ [핵심 추가] 주간 시작일 변경 시에도 모든 알람 즉시 다시 계산
+                    final LocalDate fromDate = selected[0];
+                    final LocalDate newBaseDate = fromDate.minusDays(shiftOffset[0]);
+                    if (firstRun || allOption.isChecked()) {
+                        if (changes.isEmpty()) {
+                            applyBaseDateForAll(newBaseDate);
+                        } else {
+                            new AlertDialog.Builder(this)
+                                    .setTitle("전체 기간에 적용")
+                                    .setMessage("전체 기간에 적용하면 패턴 변경 이력 " + changes.size()
+                                            + "건이 지워지고, 과거 근무 표시도 새 기준으로 바뀝니다. 계속할까요?")
+                                    .setPositiveButton("적용", (confirm, w) -> applyBaseDateForAll(newBaseDate))
+                                    .setNegativeButton("취소", null)
+                                    .show();
+                        }
+                        return;
+                    }
+                    boolean hasLaterChange = !changes.isEmpty()
+                            && changes.get(changes.size() - 1).fromDate.isAfter(fromDate);
+                    LocalDate currentBaseDate = db.getBaseDateFor(fromDate);
+                    boolean samePattern = currentBaseDate != null
+                            && Math.floorMod(ChronoUnit.DAYS.between(currentBaseDate, newBaseDate), 3L) == 0;
+                    if (samePattern && !hasLaterChange) {
+                        Toast.makeText(this, "선택한 날짜부터의 근무가 지금과 같아서 변경할 내용이 없습니다.", Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    db.addBaseDateChange(fromDate, newBaseDate);
+                    Toast.makeText(this, DateUtil.iso(fromDate) + "부터 새 근무 패턴을 적용했습니다. 이전 근무는 유지됩니다.",
+                            Toast.LENGTH_LONG).show();
                     AlarmScheduler.scheduleAllEnabled(MainActivity.this);
-                    
                     renderMonth();
                 })
                 .create();
         if (!firstRun) dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "취소", (d, which) -> d.dismiss());
+        if (undoButton != null) {
+            undoButton.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("패턴 변경 취소")
+                    .setMessage(DateUtil.iso(changes.get(changes.size() - 1).fromDate)
+                            + "부터 적용한 패턴 변경을 취소할까요? 그 날짜 이후는 바로 이전 패턴으로 돌아갑니다.")
+                    .setPositiveButton("변경 취소", (confirm, w) -> {
+                        db.removeLastBaseDateChange();
+                        Toast.makeText(this, "패턴 변경을 취소했습니다.", Toast.LENGTH_SHORT).show();
+                        AlarmScheduler.scheduleAllEnabled(MainActivity.this);
+                        renderMonth();
+                        dialog.dismiss();
+                        showBaseDateDialog(false);
+                    })
+                    .setNegativeButton("닫기", null)
+                    .show());
+        }
         dialog.setCancelable(!firstRun);
         dialog.show();
+    }
+
+    private String[] baseShiftNames() {
+        String[] codes = new String[]{DatabaseHelper.CODE_DAY, DatabaseHelper.CODE_DUTY, DatabaseHelper.CODE_OFF};
+        String[] fallbackNames = new String[]{"주간", "당직", "비번"};
+        String[] names = new String[codes.length];
+        for (int i = 0; i < codes.length; i++) {
+            ShiftType type = db.getShiftTypeByCode(codes[i]);
+            names[i] = type == null || type.name == null || type.name.trim().isEmpty() ? fallbackNames[i] : type.name;
+        }
+        return names;
+    }
+
+    private void applyBaseDateForAll(LocalDate date) {
+        db.setBaseDateForAll(date);
+        Toast.makeText(this, "주간 시작일을 저장했습니다.", Toast.LENGTH_SHORT).show();
+        AlarmScheduler.scheduleAllEnabled(MainActivity.this);
+        renderMonth();
     }
 
     private void showShiftTypesManager() {
@@ -3232,18 +3570,20 @@ public class MainActivity extends Activity {
     }
 
     private void showAboutDialog() {
-        String message = "3교대 달력알람 v0.30-alarm-auto-stop\n\n" +
+        String message = "3교대 달력알람 v0.31-sound-month-pattern\n\n" +
                 "현재 버전 기능:\n" +
                 "- 주간 → 당직 → 비번 반복 달력\n" +
-                "- 주간 시작일 설정\n" +
+                "- 주간 시작일 설정 (전체 적용 / 선택한 날짜부터 적용)\n" +
                 "- 토/일/공휴일 + 주간이면 주휴 표시\n" +
                 "- 날짜별 수동 근무 변경\n" +
                 "- 근무 종류 추가/자동 조건\n" +
                 "- 수동 휴일 추가\n" +
                 "- 기간 일정 색 라인 표시\n" +
                 "- 기본 날짜/반복 알람\n" +
-                "- 3교대 조건 알람\n\n" +
-                "알람 소리 세부 선택과 볼륨 조절은 다음 단계에서 추가 예정입니다.";
+                "- 3교대 조건 알람\n" +
+                "- 알람음 선택 (기본 알람음 / 알람별 알람음)\n" +
+                "- 지난 달/다음 달 배경색 구분, 오늘 날짜 강조\n\n" +
+                "알람 볼륨 조절은 다음 단계에서 추가 예정입니다.";
         new AlertDialog.Builder(this)
                 .setTitle("앱 정보")
                 .setMessage(message)
@@ -3251,13 +3591,17 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    private GradientDrawable makeCellBackground(boolean inCurrentMonth, boolean isToday, boolean isSelected) {
+    private GradientDrawable makeCellBackground(int backgroundColor, int monthTone, boolean todayHighlight, boolean isSelected) {
         GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(inCurrentMonth ? Color.WHITE : Color.rgb(250, 250, 250));
+        drawable.setColor(backgroundColor);
         if (isSelected) {
-            drawable.setStroke(dp(1), Color.rgb(90, 200, 250));
-        } else if (isToday) {
-            drawable.setStroke(1, Color.rgb(210, 235, 255));
+            drawable.setStroke(dp(1), toneColor(Color.rgb(90, 200, 250), monthTone));
+        } else if (todayHighlight) {
+            drawable.setStroke(1, Color.rgb(255, 200, 214));
+        } else if (monthTone == MONTH_TONE_PAST) {
+            drawable.setStroke(1, Color.rgb(226, 226, 230));
+        } else if (monthTone == MONTH_TONE_FUTURE) {
+            drawable.setStroke(1, Color.rgb(247, 241, 221));
         } else {
             drawable.setStroke(1, Color.rgb(248, 248, 250));
         }
@@ -3287,12 +3631,10 @@ public class MainActivity extends Activity {
         return Color.alpha(color) == 0;
     }
 
-    private int fadeColor(int color) {
+    private int fadeColor(int color, int monthTone) {
         if (isNoColor(color)) return Color.TRANSPARENT;
-        int r = (int) (Color.red(color) * 0.25f + 255 * 0.75f);
-        int g = (int) (Color.green(color) * 0.25f + 255 * 0.75f);
-        int b = (int) (Color.blue(color) * 0.25f + 255 * 0.75f);
-        return Color.rgb(r, g, b);
+        int target = monthTone == MONTH_TONE_CURRENT ? Color.WHITE : monthBackgroundColor(monthTone, false);
+        return blendColor(color, target, 0.75f);
     }
 
     private GradientDrawable makeCircleBackground(int color) {

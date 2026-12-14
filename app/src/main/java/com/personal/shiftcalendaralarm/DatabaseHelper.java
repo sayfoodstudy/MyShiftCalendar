@@ -17,9 +17,11 @@ import org.json.JSONObject;
 
 public class DatabaseHelper extends SQLiteOpenHelper {
     private static final String DB_NAME = "shift_calendar_alarm.db";
-    private static final int DB_VERSION = 7;
+    private static final int DB_VERSION = 8;
 
     public static final String SETTING_BASE_DATE = "base_day_shift_date";
+    public static final String SETTING_BASE_DATE_CHANGES = "base_date_changes";
+    public static final String SETTING_DEFAULT_ALARM_SOUND = "default_alarm_sound_uri";
 
     public static final String CODE_DAY = "DAY";
     public static final String CODE_DUTY = "DUTY";
@@ -93,6 +95,13 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         if (oldVersion < 3) {
             createAlarmsTable(db);
         }
+        if (oldVersion < 8) {
+            addAlarmSoundColumn(db);
+        }
+    }
+
+    private void addAlarmSoundColumn(SQLiteDatabase db) {
+        try { db.execSQL("ALTER TABLE alarms ADD COLUMN sound_uri TEXT"); } catch (Exception ignored) { }
     }
 
     private void addShiftConditionColumns(SQLiteDatabase db) {
@@ -127,7 +136,8 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 "vibrate INTEGER NOT NULL, " +
                 "next_trigger_ms INTEGER NOT NULL DEFAULT -1, " +
                 "folder_id INTEGER NOT NULL DEFAULT 0, " +
-                "sort_order INTEGER NOT NULL DEFAULT 0" +
+                "sort_order INTEGER NOT NULL DEFAULT 0, " +
+                "sound_uri TEXT" +
                 ")");
     }
 
@@ -235,6 +245,97 @@ public class DatabaseHelper extends SQLiteOpenHelper {
 
     public void setBaseDate(LocalDate date) {
         setSetting(SETTING_BASE_DATE, DateUtil.iso(date));
+    }
+
+    public static class BaseDateChange {
+        public final LocalDate fromDate;
+        public final LocalDate baseDate;
+
+        public BaseDateChange(LocalDate fromDate, LocalDate baseDate) {
+            this.fromDate = fromDate;
+            this.baseDate = baseDate;
+        }
+    }
+
+    public List<BaseDateChange> getBaseDateChanges() {
+        return parseBaseDateChanges(getSetting(SETTING_BASE_DATE_CHANGES));
+    }
+
+    static List<BaseDateChange> parseBaseDateChanges(String value) {
+        List<BaseDateChange> result = new ArrayList<>();
+        if (value == null || value.trim().isEmpty()) return result;
+        for (String part : value.split(",")) {
+            try {
+                String[] pair = part.trim().split("=");
+                LocalDate fromDate = DateUtil.parse(pair[0].trim());
+                LocalDate baseDate = pair.length > 1 ? DateUtil.parse(pair[1].trim()) : fromDate;
+                result.add(new BaseDateChange(fromDate, baseDate));
+            } catch (Exception ignored) { }
+        }
+        result.sort((a, b) -> a.fromDate.compareTo(b.fromDate));
+        return result;
+    }
+
+    static BaseDateChange findBaseDateChange(List<BaseDateChange> changes, LocalDate date) {
+        BaseDateChange found = null;
+        for (BaseDateChange change : changes) {
+            if (change.fromDate.isAfter(date)) break;
+            found = change;
+        }
+        return found;
+    }
+
+    public LocalDate getBaseDateFor(LocalDate date) {
+        BaseDateChange change = findBaseDateChange(getBaseDateChanges(), date);
+        if (change != null) return change.baseDate;
+        return getBaseDate();
+    }
+
+    public void setBaseDateForAll(LocalDate date) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            setBaseDate(date);
+            saveBaseDateChanges(new ArrayList<BaseDateChange>());
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    public void addBaseDateChange(LocalDate fromDate, LocalDate baseDate) {
+        List<BaseDateChange> kept = new ArrayList<>();
+        for (BaseDateChange change : getBaseDateChanges()) {
+            if (change.fromDate.isBefore(fromDate)) kept.add(change);
+        }
+        kept.add(new BaseDateChange(fromDate, baseDate));
+        saveBaseDateChanges(kept);
+    }
+
+    public BaseDateChange removeLastBaseDateChange() {
+        List<BaseDateChange> changes = getBaseDateChanges();
+        if (changes.isEmpty()) return null;
+        BaseDateChange removed = changes.remove(changes.size() - 1);
+        saveBaseDateChanges(changes);
+        return removed;
+    }
+
+    private void saveBaseDateChanges(List<BaseDateChange> changes) {
+        StringBuilder sb = new StringBuilder();
+        for (BaseDateChange change : changes) {
+            if (sb.length() > 0) sb.append(",");
+            sb.append(DateUtil.iso(change.fromDate)).append("=").append(DateUtil.iso(change.baseDate));
+        }
+        setSetting(SETTING_BASE_DATE_CHANGES, sb.toString());
+    }
+
+    public String getDefaultAlarmSound() {
+        String value = getSetting(SETTING_DEFAULT_ALARM_SOUND);
+        return value == null ? "" : value.trim();
+    }
+
+    public void setDefaultAlarmSound(String soundUri) {
+        setSetting(SETTING_DEFAULT_ALARM_SOUND, soundUri == null ? "" : soundUri.trim());
     }
 
     public String getSetting(String key) {
@@ -654,6 +755,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         db.update("alarms", values, "id=?", new String[]{String.valueOf(id)});
     }
 
+    public void updateAlarmSound(long id, String soundUri) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues values = new ContentValues();
+        if (soundUri == null || soundUri.trim().isEmpty()) values.putNull("sound_uri");
+        else values.put("sound_uri", soundUri.trim());
+        db.update("alarms", values, "id=?", new String[]{String.valueOf(id)});
+    }
+
     public void updateAlarmEnabled(long id, boolean enabled) {
         SQLiteDatabase db = getWritableDatabase();
         ContentValues values = new ContentValues();
@@ -924,8 +1033,14 @@ public class DatabaseHelper extends SQLiteOpenHelper {
         return cursor.getInt(index);
     }
 
+    private String getStringColumn(Cursor cursor, String name, String defaultValue) {
+        int index = cursor.getColumnIndex(name);
+        if (index < 0 || cursor.isNull(index)) return defaultValue;
+        return cursor.getString(index);
+    }
+
     private AlarmItem alarmFromCursor(Cursor cursor) {
-        return new AlarmItem(
+        AlarmItem alarm = new AlarmItem(
                 cursor.getLong(cursor.getColumnIndexOrThrow("id")),
                 cursor.getString(cursor.getColumnIndexOrThrow("title")),
                 cursor.getString(cursor.getColumnIndexOrThrow("memo")),
@@ -943,5 +1058,7 @@ public class DatabaseHelper extends SQLiteOpenHelper {
                 getLongColumn(cursor, "folder_id", AlarmItem.FOLDER_NONE),
                 getIntColumn(cursor, "sort_order", (int) cursor.getLong(cursor.getColumnIndexOrThrow("id")))
         );
+        alarm.soundUri = getStringColumn(cursor, "sound_uri", "");
+        return alarm;
     }
 }

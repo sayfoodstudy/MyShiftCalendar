@@ -5,7 +5,7 @@ import java.time.temporal.ChronoUnit;
 
 public class ShiftCalculator {
     public static ShiftResult calculate(DatabaseHelper db, LocalDate date) {
-        LocalDate baseDate = db.getBaseDate();
+        LocalDate baseDate = db.getBaseDateFor(date);
         if (baseDate == null) baseDate = LocalDate.now();
 
         long diff = ChronoUnit.DAYS.between(baseDate, date);

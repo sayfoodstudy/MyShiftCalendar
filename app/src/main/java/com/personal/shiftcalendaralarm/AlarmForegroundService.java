@@ -32,6 +32,7 @@ public class AlarmForegroundService extends Service {
     public static final String KEY_MISSED_ALARM_TIME = "missed_alarm_time";
 
     private static final long AUTO_STOP_DELAY_MS = 60_000L;
+    private static final long SOUND_CHECK_DELAY_MS = 2_000L;
 
     private Ringtone ringtone;
     private Vibrator vibrator;
@@ -43,6 +44,7 @@ public class AlarmForegroundService extends Service {
         stopAlarmSound();
         stopForegroundAndSelf();
     };
+    private final Runnable soundCheckRunnable = this::fallbackToDefaultSoundIfSilent;
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -79,8 +81,12 @@ public class AlarmForegroundService extends Service {
         currentAlarmId = alarmId;
         DatabaseHelper db = new DatabaseHelper(this);
         AlarmItem alarm;
+        String defaultSound = "";
         try {
             alarm = db.getAlarm(alarmId);
+            try {
+                defaultSound = db.getDefaultAlarmSound();
+            } catch (Exception ignored) { }
         } finally {
             db.close();
         }
@@ -99,7 +105,7 @@ public class AlarmForegroundService extends Service {
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(AlarmReceiver.notificationId(alarmId), notification);
         }
-        startSoundAndVibration(alarm);
+        startSoundAndVibration(alarm, defaultSound);
         showAlarmScreen(alarm.id);
         autoStopHandler.removeCallbacks(autoStopRunnable);
         autoStopHandler.postDelayed(autoStopRunnable, AUTO_STOP_DELAY_MS);
@@ -173,20 +179,16 @@ public class AlarmForegroundService extends Service {
                 .build();
     }
 
-    private void startSoundAndVibration(AlarmItem alarm) {
+    private void startSoundAndVibration(AlarmItem alarm, String defaultSound) {
         stopAlarmSound();
-        try {
-            Uri alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-            if (alarmUri == null) alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-            ringtone = RingtoneManager.getRingtone(this, alarmUri);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && ringtone != null) {
-                ringtone.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build());
-            }
-            if (ringtone != null) ringtone.play();
-        } catch (Exception ignored) { }
+        Uri chosenUri = AlarmSound.resolve(alarm.soundUri, defaultSound);
+        Uri fallbackUri = AlarmSound.systemDefaultUri();
+        boolean customSound = fallbackUri != null && !fallbackUri.equals(chosenUri);
+        boolean started = playSound(chosenUri);
+        if (customSound) {
+            if (started) autoStopHandler.postDelayed(soundCheckRunnable, SOUND_CHECK_DELAY_MS);
+            else playSound(fallbackUri);
+        }
 
         if (alarm.vibrate) {
             try {
@@ -203,7 +205,42 @@ public class AlarmForegroundService extends Service {
         }
     }
 
+    private boolean playSound(Uri soundUri) {
+        if (soundUri == null) return false;
+        try {
+            Ringtone created = RingtoneManager.getRingtone(this, soundUri);
+            if (created == null) return false;
+            created.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build());
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) created.setLooping(true);
+            created.play();
+            ringtone = created;
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private void fallbackToDefaultSoundIfSilent() {
+        if (ringtone == null) return;
+        boolean playing;
+        try {
+            playing = ringtone.isPlaying();
+        } catch (Exception e) {
+            playing = false;
+        }
+        if (playing) return;
+        try {
+            ringtone.stop();
+        } catch (Exception ignored) { }
+        ringtone = null;
+        playSound(AlarmSound.systemDefaultUri());
+    }
+
     private void stopAlarmSound() {
+        autoStopHandler.removeCallbacks(soundCheckRunnable);
         try {
             if (ringtone != null && ringtone.isPlaying()) ringtone.stop();
         } catch (Exception ignored) { }
