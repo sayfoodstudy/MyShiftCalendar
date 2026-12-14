@@ -516,7 +516,7 @@ public class MainActivity extends Activity {
 
     private int monthBackgroundColor(int monthTone, boolean inCurrentMonth) {
         if (monthTone == MONTH_TONE_PAST) return Color.rgb(235, 235, 238);
-        if (monthTone == MONTH_TONE_FUTURE) return Color.rgb(255, 251, 236);
+        if (monthTone == MONTH_TONE_FUTURE) return Color.rgb(255, 253, 246);
         return inCurrentMonth ? Color.WHITE : Color.rgb(250, 250, 250);
     }
 
@@ -1060,11 +1060,9 @@ public class MainActivity extends Activity {
                         Toast.makeText(this, selected.name + "으로 변경했습니다.", Toast.LENGTH_SHORT).show();
                     }
 
-                    // ⭐ [핵심 추가] 근무가 바뀌었으므로 즉시 오늘 알람을 재계산해서 자동 반영합니다!
-                    AlarmScheduler.scheduleAllEnabled(MainActivity.this);
-
                     renderMonth();
                     showDayDetail(date);
+                    AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                 })
                 .show();
     }
@@ -2806,7 +2804,7 @@ public class MainActivity extends Activity {
             currentMonth = selectedDate.withDayOfMonth(1);
             renderMonth();
             updateSelectedMemoPanel(selectedDate);
-            AlarmScheduler.scheduleAllEnabled(this);
+            AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
             Toast.makeText(this, "데이터 복원을 완료했습니다.", Toast.LENGTH_LONG).show();
         } catch (Exception e) {
             Toast.makeText(this, "복원 실패: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -2982,8 +2980,8 @@ public class MainActivity extends Activity {
                     db.addBaseDateChange(fromDate, newBaseDate);
                     Toast.makeText(this, DateUtil.iso(fromDate) + "부터 새 근무 패턴을 적용했습니다. 이전 근무는 유지됩니다.",
                             Toast.LENGTH_LONG).show();
-                    AlarmScheduler.scheduleAllEnabled(MainActivity.this);
                     renderMonth();
+                    AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                 })
                 .create();
         if (!firstRun) dialog.setButton(AlertDialog.BUTTON_NEGATIVE, "취소", (d, which) -> d.dismiss());
@@ -2995,10 +2993,10 @@ public class MainActivity extends Activity {
                     .setPositiveButton("변경 취소", (confirm, w) -> {
                         db.removeLastBaseDateChange();
                         Toast.makeText(this, "패턴 변경을 취소했습니다.", Toast.LENGTH_SHORT).show();
-                        AlarmScheduler.scheduleAllEnabled(MainActivity.this);
                         renderMonth();
                         dialog.dismiss();
                         showBaseDateDialog(false);
+                        AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                     })
                     .setNegativeButton("닫기", null)
                     .show());
@@ -3021,8 +3019,8 @@ public class MainActivity extends Activity {
     private void applyBaseDateForAll(LocalDate date) {
         db.setBaseDateForAll(date);
         Toast.makeText(this, "주간 시작일을 저장했습니다.", Toast.LENGTH_SHORT).show();
-        AlarmScheduler.scheduleAllEnabled(MainActivity.this);
         renderMonth();
+        AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
     }
 
     private void showShiftTypesManager() {
@@ -3173,9 +3171,9 @@ public class MainActivity extends Activity {
                 .setView(wrapInScrollView(root))
                 .setPositiveButton("저장", (dialog, which) -> {
                     db.updateShiftTypeCondition(type.id, enabled[0], baseShiftId[0], holidayFilter[0], weekdayMask[0]);
-                    AlarmScheduler.scheduleAllEnabled(this);
                     Toast.makeText(this, "근무 자동 조건을 저장했습니다.", Toast.LENGTH_SHORT).show();
                     renderMonth();
+                    AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                 })
                 .setNegativeButton("취소", null)
                 .show();
@@ -3238,7 +3236,7 @@ public class MainActivity extends Activity {
                     applyShiftBadgeStyle(badge, type);
                     updateShiftTypeInfoText(info, type);
                     renderMonth();
-                    AlarmScheduler.scheduleAllEnabled(this);
+                    AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                     Toast.makeText(this, "근무 종류를 수정했습니다.", Toast.LENGTH_SHORT).show();
                 })
                 .setNegativeButton("취소", null)
@@ -3412,7 +3410,7 @@ public class MainActivity extends Activity {
                     if (deleted) {
                         listRoot.removeView(rowView);
                         renderMonth();
-                        AlarmScheduler.scheduleAllEnabled(this);
+                        AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                     }
                     Toast.makeText(this, deleted ? "삭제했습니다." : "삭제하지 못했습니다.", Toast.LENGTH_SHORT).show();
                 })
@@ -3495,7 +3493,7 @@ public class MainActivity extends Activity {
                 db.deleteCustomHoliday(date);
                 root.removeView(row);
                 renderMonth();
-                AlarmScheduler.scheduleAllEnabled(this);
+                AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                 Toast.makeText(this, "수동 휴일을 삭제했습니다.", Toast.LENGTH_SHORT).show();
             } catch (Exception e) {
                 Toast.makeText(this, "삭제하지 못했습니다.", Toast.LENGTH_SHORT).show();
@@ -3535,7 +3533,7 @@ public class MainActivity extends Activity {
                 .setPositiveButton("저장", (dialog, which) -> {
                     db.addCustomHoliday(selected[0], nameInput.getText().toString().trim());
                     renderMonth();
-                    AlarmScheduler.scheduleAllEnabled(this);
+                    AlarmScheduler.scheduleAllEnabledAsync(getApplicationContext());
                     Toast.makeText(this, "수동 휴일을 추가했습니다.", Toast.LENGTH_SHORT).show();
                     showManualHolidayManager();
                 })
@@ -3570,7 +3568,7 @@ public class MainActivity extends Activity {
     }
 
     private void showAboutDialog() {
-        String message = "3교대 달력알람 v0.31-sound-month-pattern\n\n" +
+        String message = "3교대 달력알람 v0.32-sound-month-pattern-fix\n\n" +
                 "현재 버전 기능:\n" +
                 "- 주간 → 당직 → 비번 반복 달력\n" +
                 "- 주간 시작일 설정 (전체 적용 / 선택한 날짜부터 적용)\n" +
@@ -3582,7 +3580,8 @@ public class MainActivity extends Activity {
                 "- 기본 날짜/반복 알람\n" +
                 "- 3교대 조건 알람\n" +
                 "- 알람음 선택 (기본 알람음 / 알람별 알람음)\n" +
-                "- 지난 달/다음 달 배경색 구분, 오늘 날짜 강조\n\n" +
+                "- 지난 달/다음 달 배경색 구분, 오늘 날짜 강조\n" +
+                "- 패턴 변경 즉시 달력 반영 (앱 재실행 불필요)\n\n" +
                 "알람 볼륨 조절은 다음 단계에서 추가 예정입니다.";
         new AlertDialog.Builder(this)
                 .setTitle("앱 정보")
@@ -3601,7 +3600,7 @@ public class MainActivity extends Activity {
         } else if (monthTone == MONTH_TONE_PAST) {
             drawable.setStroke(1, Color.rgb(226, 226, 230));
         } else if (monthTone == MONTH_TONE_FUTURE) {
-            drawable.setStroke(1, Color.rgb(247, 241, 221));
+            drawable.setStroke(1, Color.rgb(251, 248, 238));
         } else {
             drawable.setStroke(1, Color.rgb(248, 248, 250));
         }
